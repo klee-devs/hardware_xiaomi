@@ -221,6 +221,9 @@ ndk::ScopedAStatus Session::onContextChanged(const common::OperationContext& /*c
 }
 
 ndk::ScopedAStatus Session::onPointerCancelWithContext(const PointerContext& /*context*/) {
+    if (mUdfpsHandler) {
+        mUdfpsHandler->onFingerUp();
+    }
     return ndk::ScopedAStatus::ok();
 }
 
@@ -392,6 +395,9 @@ void Session::notify(const fingerprint_msg_t* msg) {
             ALOGD("onEnrollResult(fid=%d, rem=%d)", msg->data.enroll.finger.fid,
                   msg->data.enroll.samples_remaining);
 #endif
+            if (msg->data.enroll.samples_remaining == 0 && mUdfpsHandler) {
+                mUdfpsHandler->onFingerUp();
+            }
             mCb->onEnrollmentProgress(msg->data.enroll.finger.fid,
                                       msg->data.enroll.samples_remaining);
 
