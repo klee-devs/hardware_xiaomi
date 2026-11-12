@@ -606,6 +606,8 @@ void HalProxy::handlePendingWrites() {
             size_t numWakeupEvents = mPendingWriteEventsQueue.front().second;
             size_t eventQueueSize = mEventQueue->getQuantumCount();
             size_t numToWrite = std::min(pendingWriteEvents.size(), eventQueueSize);
+            size_t numWakeupEventsInBatch =
+                    std::min(numWakeupEvents, countNumWakeupEvents(pendingWriteEvents, numToWrite));
             lock.unlock();
             if (!mEventQueue->writeBlocking(
                         pendingWriteEvents.data(), numToWrite,
@@ -614,18 +616,16 @@ void HalProxy::handlePendingWrites() {
                         kPendingWriteTimeoutNs, mEventQueueFlag)) {
                 ALOGE("Dropping %zu events after blockingWrite failed (is system_server running?).",
                       numToWrite);
-                if (numWakeupEvents > 0) {
-                    if (pendingWriteEvents.size() > eventQueueSize) {
-                        decrementRefCountAndMaybeReleaseWakelock(
-                                countNumWakeupEvents(pendingWriteEvents, eventQueueSize));
-                    } else {
-                        decrementRefCountAndMaybeReleaseWakelock(numWakeupEvents);
-                    }
+                if (numWakeupEventsInBatch > 0) {
+                    decrementRefCountAndMaybeReleaseWakelock(numWakeupEventsInBatch);
                 }
             }
             lock.lock();
             mSizePendingWriteEventsQueue -= numToWrite;
             if (pendingWriteEvents.size() > eventQueueSize) {
+                // The first batch is now either posted or dropped; retain only wake-up events
+                // still present in the pending queue entry.
+                mPendingWriteEventsQueue.front().second -= numWakeupEventsInBatch;
                 // TODO(b/143302327): Check if this erase operation is too inefficient. It will copy
                 // all the events ahead of it down to fill gap off array at front after the erase.
                 pendingWriteEvents.erase(pendingWriteEvents.begin(),
@@ -688,9 +688,8 @@ void HalProxy::postEventsToMessageQueue(const std::vector<Event>& events, size_t
                                         V2_0::implementation::ScopedWakelock wakelock) {
     size_t numToWrite = 0;
     std::lock_guard<std::mutex> lock(mEventQueueWriteMutex);
-    if (wakelock.isLocked()) {
-        incrementRefCountAndMaybeAcquireWakelock(numWakeupEvents);
-    }
+    const bool wakeupEventsCounted =
+            wakelock.isLocked() && incrementRefCountAndMaybeAcquireWakelock(numWakeupEvents);
     if (mPendingWriteEventsQueue.empty()) {
         numToWrite = std::min(events.size(), mEventQueue->availableToWrite());
         if (numToWrite > 0) {
@@ -704,14 +703,23 @@ void HalProxy::postEventsToMessageQueue(const std::vector<Event>& events, size_t
         }
     }
     size_t numLeft = events.size() - numToWrite;
-    if (numToWrite < events.size() &&
-        mSizePendingWriteEventsQueue + numLeft <= kMaxSizePendingWriteEventsQueue) {
+    if (numLeft > 0) {
         std::vector<Event> eventsLeft(events.begin() + numToWrite, events.end());
-        mPendingWriteEventsQueue.push({eventsLeft, numWakeupEvents});
-        mSizePendingWriteEventsQueue += numLeft;
-        mMostEventsObservedPendingWriteEventsQueue =
-                std::max(mMostEventsObservedPendingWriteEventsQueue, mSizePendingWriteEventsQueue);
-        mEventQueueWriteCV.notify_one();
+        size_t numWakeupEventsWritten =
+                std::min(numWakeupEvents, countNumWakeupEvents(events, numToWrite));
+        size_t numWakeupEventsLeft =
+                wakeupEventsCounted ? numWakeupEvents - numWakeupEventsWritten : 0;
+        if (mSizePendingWriteEventsQueue + numLeft <= kMaxSizePendingWriteEventsQueue) {
+            mPendingWriteEventsQueue.push({eventsLeft, numWakeupEventsLeft});
+            mSizePendingWriteEventsQueue += numLeft;
+            mMostEventsObservedPendingWriteEventsQueue =
+                    std::max(mMostEventsObservedPendingWriteEventsQueue,
+                             mSizePendingWriteEventsQueue);
+            mEventQueueWriteCV.notify_one();
+        } else if (numWakeupEventsLeft > 0) {
+            // The remaining events will be dropped, so release their wake-lock references.
+            decrementRefCountAndMaybeReleaseWakelock(numWakeupEventsLeft);
+        }
     }
 }
 
@@ -735,11 +743,13 @@ void HalProxy::decrementRefCountAndMaybeReleaseWakelock(size_t delta,
                                                         int64_t timeoutStart /* = -1 */) {
     if (!mThreadsRun.load()) return;
     std::lock_guard<std::recursive_mutex> lockGuard(mWakelockMutex);
+    if (timeoutStart == -1) timeoutStart = mWakelockTimeoutResetTime;
+    // Late FMQ acknowledgements can arrive after a timed-out wakelock was reset.
+    // A zero count is already a no-op and is not an underflow.
+    if (mWakelockRefCount == 0 || timeoutStart < mWakelockTimeoutResetTime) return;
     if (delta > mWakelockRefCount) {
         ALOGE("Decrementing wakelock ref count by %zu when count is %zu", delta, mWakelockRefCount);
     }
-    if (timeoutStart == -1) timeoutStart = mWakelockTimeoutResetTime;
-    if (mWakelockRefCount == 0 || timeoutStart < mWakelockTimeoutResetTime) return;
     mWakelockRefCount -= std::min(mWakelockRefCount, delta);
     if (mWakelockRefCount == 0) {
         release_wake_lock(kWakelockName);
