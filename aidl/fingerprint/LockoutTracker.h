@@ -9,6 +9,7 @@
 
 #include <android/binder_to_string.h>
 #include <stdint.h>
+#include <mutex>
 #include <string>
 
 #define LOCKOUT_TIMED_THRESHOLD 5
@@ -19,16 +20,18 @@ namespace aidl::android::hardware::biometrics::fingerprint {
 
 class LockoutTracker {
   public:
-    LockoutTracker() : mFailedCount(0) {}
-    ~LockoutTracker() {}
-
     enum class LockoutMode : int8_t { kNone = 0, kTimed, kPermanent };
+
+    LockoutTracker() = default;
 
     void reset(bool clearAttemptCounter);
     LockoutMode getMode();
+    int64_t getTimedLockoutStart();
+    bool clearTimedLockout(int64_t expectedStart);
     void addFailedAttempt();
     int64_t getLockoutTimeLeft();
     inline std::string toString() const {
+        std::lock_guard<std::mutex> lock(mMutex);
         std::ostringstream os;
         os << "----- LockoutTracker:: -----" << std::endl;
         os << "LockoutTracker::mFailedCount:" << mFailedCount;
@@ -38,9 +41,10 @@ class LockoutTracker {
     }
 
   private:
-    int32_t mFailedCount;
-    int64_t mLockoutTimedStart;
-    LockoutMode mCurrentMode;
+    mutable std::mutex mMutex;
+    int32_t mFailedCount = 0;
+    int64_t mLockoutTimedStart = 0;
+    LockoutMode mCurrentMode = LockoutMode::kNone;
 };
 
 }  // namespace aidl::android::hardware::biometrics::fingerprint

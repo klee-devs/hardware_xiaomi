@@ -7,6 +7,9 @@
 
 #include "Fingerprint.h"
 
+#include <cerrno>
+#include <format>
+
 #include <android-base/properties.h>
 #include <fingerprint.sysprop.h>
 #include "util/Util.h"
@@ -91,6 +94,8 @@ Fingerprint::Fingerprint(std::shared_ptr<FingerprintConfig> config) : mConfig(st
         mUdfpsHandlerFactory = getUdfpsHandlerFactory();
         if (!mUdfpsHandlerFactory) {
             ALOGE("Can't get UdfpsHandlerFactory");
+        } else if (mDevice == nullptr) {
+            ALOGE("Can't initialize UDFPS handler without an open fingerprint HAL");
         } else {
             mUdfpsHandler = mUdfpsHandlerFactory->create();
             if (!mUdfpsHandler) {
@@ -115,8 +120,9 @@ Fingerprint::Fingerprint(std::shared_ptr<FingerprintConfig> config) : mConfig(st
 
 Fingerprint::~Fingerprint() {
     ALOGV("~Fingerprint()");
-    if (mUdfpsHandler) {
+    if (mUdfpsHandler != nullptr && mUdfpsHandlerFactory != nullptr) {
         mUdfpsHandlerFactory->destroy(mUdfpsHandler);
+        mUdfpsHandler = nullptr;
     }
     if (mDevice == nullptr) {
         ALOGE("No valid device");
@@ -244,7 +250,29 @@ ndk::ScopedAStatus Fingerprint::createSession(int32_t /*sensorId*/, int32_t user
                                               std::shared_ptr<ISession>* out) {
     CHECK(mSession == nullptr || mSession->isClosed()) << "Open session already exists!";
 
-    mSession = SharedRefBase::make<Session>(mDevice, mUdfpsHandler, userId, cb, mLockoutTracker);
+    if (mDevice == nullptr) {
+        ALOGE("Cannot create fingerprint session without a valid device");
+        return ndk::ScopedAStatus::fromServiceSpecificError(-ENODEV);
+    }
+
+    const std::string path = std::format("/data/vendor_de/{}/fpdata/", userId);
+    const int setActiveGroupResult = mDevice->set_active_group(mDevice, userId, path.c_str());
+    if (setActiveGroupResult != 0) {
+        ALOGE("set_active_group failed for user %d: %d", userId, setActiveGroupResult);
+        return ndk::ScopedAStatus::fromServiceSpecificError(setActiveGroupResult);
+    }
+
+    std::shared_ptr<LockoutTracker> lockoutTracker;
+    {
+        std::lock_guard<std::mutex> lock(mLockoutTrackersMutex);
+        auto trackerIt = mLockoutTrackers.find(userId);
+        if (trackerIt == mLockoutTrackers.end()) {
+            trackerIt = mLockoutTrackers.emplace(userId, std::make_shared<LockoutTracker>()).first;
+        }
+        lockoutTracker = trackerIt->second;
+    }
+
+    mSession = SharedRefBase::make<Session>(mDevice, mUdfpsHandler, userId, cb, lockoutTracker);
     *out = mSession;
 
     mSession->linkToDeath(cb->asBinder().get());

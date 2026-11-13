@@ -8,10 +8,11 @@
 
 namespace aidl::android::hardware::biometrics::fingerprint {
 
-CancellationSignal::CancellationSignal(Session* session) : mSession(session) {}
+CancellationSignal::CancellationSignal(std::weak_ptr<Session> session) : mSession(session) {}
 
 ndk::ScopedAStatus CancellationSignal::cancel() {
-    return mSession->cancel();
+    if (const auto session = mSession.lock()) return session->cancel();
+    return ndk::ScopedAStatus::ok();
 }
 
 }  // namespace aidl::android::hardware::biometrics::fingerprint

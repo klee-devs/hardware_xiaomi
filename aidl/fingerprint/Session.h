@@ -7,6 +7,11 @@
 #pragma once
 #define LOG_TAG "android.hardware.biometrics.fingerprint-service.xiaomi"
 
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+
 #include <aidl/android/hardware/biometrics/fingerprint/BnSession.h>
 #include <aidl/android/hardware/biometrics/fingerprint/ISessionCallback.h>
 #include <android/log.h>
@@ -33,7 +38,8 @@ void onClientDeath(void* cookie);
 class Session : public BnSession {
   public:
     Session(fingerprint_device_t* device, UdfpsHandler* udfpsHandler, int userId,
-            std::shared_ptr<ISessionCallback> cb, LockoutTracker lockoutTracker);
+            std::shared_ptr<ISessionCallback> cb,
+            std::shared_ptr<LockoutTracker> lockoutTracker);
     ndk::ScopedAStatus generateChallenge() override;
     ndk::ScopedAStatus revokeChallenge(int64_t challenge) override;
     ndk::ScopedAStatus enroll(const HardwareAuthToken& hat,
@@ -71,8 +77,8 @@ class Session : public BnSession {
 
   private:
     fingerprint_device_t* mDevice;
-    LockoutTracker mLockoutTracker;
-    bool mClosed = false;
+    std::shared_ptr<LockoutTracker> mLockoutTracker;
+    std::atomic_bool mClosed = false;
 
     // static ndk::ScopedAStatus ErrorFilter(int32_t error);
     static Error VendorErrorFilter(int32_t error, int32_t* vendorCode);
@@ -80,10 +86,14 @@ class Session : public BnSession {
 
     bool checkSensorLockout();
     void clearLockout(bool clearAttemptCounter);
-    void startLockoutTimer(int64_t timeout);
-    void lockoutTimerExpired();
+    void startLockoutTimer(int64_t timeout, int64_t lockoutStart);
+    void abortLockoutTimer();
+    void lockoutTimerExpired(uint64_t timerGeneration, int64_t lockoutStart);
 
     // lockout timer
+    std::mutex mLockoutTimerMutex;
+    uint64_t mLockoutTimerGeneration = 0;
+    int64_t mLockoutTimerStart = 0;
     bool mIsLockoutTimerStarted = false;
     bool mIsLockoutTimerAborted = false;
 
