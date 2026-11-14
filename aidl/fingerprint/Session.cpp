@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <system_error>
+#include <memory>
+#include <new>
+#include <pthread.h>
 #include <thread>
 
 #include "Legacy2Aidl.h"
@@ -367,21 +369,57 @@ void Session::startLockoutTimer(int64_t timeout, int64_t lockoutStart) {
     }
 
     const std::weak_ptr<Session> weakSession = ref<Session>();
-    try {
-        std::thread([timeout, timerGeneration, lockoutStart, weakSession]() {
-            std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
-            if (const auto session = weakSession.lock()) {
-                session->lockoutTimerExpired(timerGeneration, lockoutStart);
-            }
-        }).detach();
-    } catch (const std::system_error& error) {
+    const auto resetTimerState = [this, timerGeneration]() {
         std::lock_guard<std::mutex> lock(mLockoutTimerMutex);
         if (timerGeneration == mLockoutTimerGeneration) {
             mIsLockoutTimerStarted = false;
             mIsLockoutTimerAborted = true;
             mLockoutTimerStart = 0;
         }
-        ALOGE("Failed to start lockout timer: %s", error.what());
+    };
+
+    struct LockoutTimerData {
+        int64_t timeout;
+        uint64_t timerGeneration;
+        int64_t lockoutStart;
+        std::weak_ptr<Session> weakSession;
+    };
+
+    auto* timerData = new (std::nothrow)
+            LockoutTimerData{timeout, timerGeneration, lockoutStart, weakSession};
+    if (timerData == nullptr) {
+        resetTimerState();
+        ALOGE("Failed to start lockout timer: out of memory");
+        return;
+    }
+
+    const auto timerThread = [](void* arg) -> void* {
+        std::unique_ptr<LockoutTimerData> data(static_cast<LockoutTimerData*>(arg));
+        std::this_thread::sleep_for(std::chrono::milliseconds(data->timeout));
+        if (const auto session = data->weakSession.lock()) {
+            session->lockoutTimerExpired(data->timerGeneration, data->lockoutStart);
+        }
+        return nullptr;
+    };
+
+    pthread_attr_t attributes;
+    int error = pthread_attr_init(&attributes);
+    if (error == 0) {
+        error = pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        if (error == 0) {
+            pthread_t thread;
+            error = pthread_create(&thread, &attributes, timerThread, timerData);
+            if (error == 0) {
+                timerData = nullptr;
+            }
+        }
+        pthread_attr_destroy(&attributes);
+    }
+
+    if (error != 0) {
+        delete timerData;
+        resetTimerState();
+        ALOGE("Failed to start lockout timer: pthread error %d", error);
     }
 }
 
